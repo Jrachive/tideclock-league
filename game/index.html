@@ -1,0 +1,522 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tideclock League — tidal circuit racing</title>
+<style>
+  html,body{margin:0;padding:0;background:#0b1c22;height:100%;overflow:hidden;font-family:Verdana,Geneva,sans-serif}
+  #wrap{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:#0b1c22}
+  canvas{display:block;box-shadow:0 0 0 2px #12303a}
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="game" width="1280" height="480"></canvas></div>
+<script>
+"use strict";
+/* Tideclock League: original top-down tidal circuit racer.
+   Race 7 rivals over 4 tidal circuits in 6 cars. Drift to charge boost,
+   slipstream rivals for a tow, mind the wet patches when the tide clock
+   turns, and take the championship on points across all four rounds. */
+const W = 1280, H = 480;
+const canvas = document.getElementById("game");
+const ctx = canvas.getContext("2d");
+const TAU = Math.PI * 2;
+function clamp(v, a, b) { return v < a ? a : (v > b ? b : v); }
+function lerp(a, b, t) { return a + (b - a) * t; }
+function dist2(ax, ay, bx, by) { const dx = ax - bx, dy = ay - by; return dx * dx + dy * dy; }
+function fmtTime(s) {
+  if (!isFinite(s) || s <= 0) return "--:--.---";
+  const m = Math.floor(s / 60), sec = s - m * 60;
+  return m + ":" + (sec < 10 ? "0" : "") + sec.toFixed(3);
+}
+function seededRandom(seed) {
+  let s = seed >>> 0;
+  return function () { s = (s * 1664525 + 1013904223) >>> 0; return s / 4294967296; };
+}
+/* ---------------- Cars ---------------- */
+const CARS = [
+  { name: "Sluice Runner", color: "#e8b13a", top: 332, accel: 168, grip: 3.4, blurb: "Balanced gate car" },
+  { name: "Mudlark", color: "#4fae62", top: 318, accel: 182, grip: 3.9, blurb: "Grips the wet stuff" },
+  { name: "Bell Buoy", color: "#d64541", top: 348, accel: 158, grip: 3.0, blurb: "Fast, loose, loud" },
+  { name: "Causeway Cat", color: "#7d6fd1", top: 326, accel: 174, grip: 3.6, blurb: "Neat through S-bends" },
+  { name: "Salt Pan Dart", color: "#e7e3d8", top: 356, accel: 164, grip: 2.8, blurb: "Top speed specialist" },
+  { name: "Reedcutter", color: "#2f9db3", top: 322, accel: 190, grip: 3.7, blurb: "Launch off the line" }
+];
+const RIVAL_NAMES = ["Wren", "Tallow", "Mireille", "Odo", "Sable", "Fenwick", "Una"];
+const RIVAL_COLORS = ["#c95d8f", "#8a9a3b", "#b06a2c", "#5b7fb8", "#9c4a4a", "#4a8f7d", "#a38ac9"];
+/* ---------------- Circuits ---------------- */
+const CIRCUITS = [
+  { name: "Lowwater Causeway", laps: 3, theme: { ground: "#9db98a", ground2: "#8cab77", road: "#4c5157", kerb: "#e8e3d5", water: "#3f8ea6", deco: "#5d7d4c" },
+    points: [[300,800],[620,760],[900,820],[1150,700],[1250,480],[1100,300],[830,240],[560,300],[350,430],[260,620]],
+    note: "Tidal flats, one long causeway straight" },
+  { name: "Brineworks Yard", laps: 3, theme: { ground: "#e6dcc4", ground2: "#dccfb0", road: "#5a5348", kerb: "#c95d4a", water: "#d98a9e", deco: "#b8a888" },
+    points: [[280,760],[560,820],[850,760],[1120,820],[1280,640],[1150,420],[1280,260],[1000,180],[700,260],[430,200],[280,380],[360,600]],
+    note: "Salt pans and yard hairpins" },
+  { name: "Ferrybell Quay", laps: 4, theme: { ground: "#7d8aa0", ground2: "#6d7c92", road: "#3d434c", kerb: "#e8b13a", water: "#2c5f7c", deco: "#54637a" },
+    points: [[320,820],[700,780],[1050,840],[1260,660],[1120,470],[1240,300],[980,200],[640,280],[420,180],[260,360],[380,560],[300,700]],
+    note: "Harbour dusk, quay switchbacks" },
+  { name: "Reedmarsh Loop", laps: 3, theme: { ground: "#6f9a5e", ground2: "#5f8a4f", road: "#4a4f45", kerb: "#e8e3d5", water: "#4a7d8c", deco: "#3f6634" },
+    points: [[300,780],[600,700],[760,820],[1050,740],[1240,540],[1080,340],[820,420],[620,300],[400,380],[300,560]],
+    note: "Wetland esses, reed-lined bends" }
+];
+const TRACK_HALF = 46;
+const WORLD_W = 1560, WORLD_H = 1020;
+function buildCenterline(points, samplesPerSeg) {
+  const pts = [], n = points.length;
+  for (let i = 0; i < n; i++) {
+    const p0 = points[(i - 1 + n) % n], p1 = points[i], p2 = points[(i + 1) % n], p3 = points[(i + 2) % n];
+    for (let j = 0; j < samplesPerSeg; j++) {
+      const t = j / samplesPerSeg, t2 = t * t, t3 = t2 * t;
+      pts.push({
+        x: 0.5 * ((2 * p1[0]) + (-p0[0] + p2[0]) * t + (2 * p0[0] - 5 * p1[0] + 4 * p2[0] - p3[0]) * t2 + (-p0[0] + 3 * p1[0] - 3 * p2[0] + p3[0]) * t3),
+        y: 0.5 * ((2 * p1[1]) + (-p0[1] + p2[1]) * t + (2 * p0[1] - 5 * p1[1] + 4 * p2[1] - p3[1]) * t2 + (-p0[1] + 3 * p1[1] - 3 * p2[1] + p3[1]) * t3)
+      });
+    }
+  }
+  for (let i = 0; i < pts.length; i++) {
+    const a = pts[i], b = pts[(i + 1) % pts.length];
+    a.angle = Math.atan2(b.y - a.y, b.x - a.x);
+    a.nx = -Math.sin(a.angle); a.ny = Math.cos(a.angle);
+  }
+  return pts;
+}
+function nearestSample(line, x, y, hint) {
+  let best = hint, bestD = Infinity;
+  for (let k = -30; k <= 30; k++) {
+    const i = (hint + k + line.length) % line.length;
+    const d = dist2(x, y, line[i].x, line[i].y);
+    if (d < bestD) { bestD = d; best = i; }
+  }
+  return best;
+}
+function renderTrack(circuit) {
+  const line = buildCenterline(circuit.points, 26);
+  const off = document.createElement("canvas");
+  off.width = WORLD_W; off.height = WORLD_H;
+  const g = off.getContext("2d");
+  const th = circuit.theme;
+  g.fillStyle = th.ground; g.fillRect(0, 0, WORLD_W, WORLD_H);
+  const rnd = seededRandom(circuit.name.length * 977 + 13);
+  for (let i = 0; i < 260; i++) {
+    g.fillStyle = rnd() > 0.5 ? th.ground2 : th.water;
+    g.globalAlpha = 0.16 + rnd() * 0.2;
+    g.beginPath(); g.ellipse(rnd() * WORLD_W, rnd() * WORLD_H, 18 + rnd() * 70, 10 + rnd() * 30, rnd() * TAU, 0, TAU); g.fill();
+  }
+  g.globalAlpha = 1;
+  function strokeRoad(width, style) {
+    g.strokeStyle = style; g.lineWidth = width; g.lineJoin = "round"; g.lineCap = "round";
+    g.beginPath();
+    g.moveTo(line[0].x, line[0].y);
+    for (let i = 1; i <= line.length; i++) { const p = line[i % line.length]; g.lineTo(p.x, p.y); }
+    g.stroke();
+  }
+  strokeRoad(TRACK_HALF * 2 + 14, th.kerb);
+  strokeRoad(TRACK_HALF * 2, th.road);
+  g.strokeStyle = "rgba(255,255,255,0.5)"; g.lineWidth = 3; g.setLineDash([22, 26]);
+  g.beginPath(); g.moveTo(line[0].x, line[0].y);
+  for (let i = 1; i <= line.length; i++) { const p = line[i % line.length]; g.lineTo(p.x, p.y); }
+  g.stroke(); g.setLineDash([]);
+  /* start / finish chequered line */
+  const s0 = line[0];
+  g.save(); g.translate(s0.x, s0.y); g.rotate(s0.angle);
+  for (let r = 0; r < 4; r++) for (let c = 0; c < 8; c++) {
+    g.fillStyle = (r + c) % 2 ? "#111" : "#f5f2e8";
+    g.fillRect(-8 + r * 4, -TRACK_HALF + c * (TRACK_HALF * 2 / 8), 4, TRACK_HALF * 2 / 8);
+  }
+  g.restore();
+  /* boost pads + wet patches + scenery */
+  const pads = [], wets = [];
+  for (let i = 40; i < line.length; i += 52) pads.push(i);
+  for (let i = 66; i < line.length; i += 78) wets.push(i);
+  for (const i of pads) {
+    const p = line[i];
+    g.save(); g.translate(p.x, p.y); g.rotate(p.angle);
+    g.fillStyle = "#ffd94a"; g.beginPath();
+    g.moveTo(-14, -16); g.lineTo(10, 0); g.lineTo(-14, 16); g.lineTo(-6, 0); g.closePath(); g.fill();
+    g.restore();
+  }
+  for (const i of wets) {
+    const p = line[i];
+    g.fillStyle = "rgba(70,140,180,0.45)";
+    g.beginPath(); g.ellipse(p.x, p.y, 30, 16, p.angle, 0, TAU); g.fill();
+  }
+  for (let i = 0; i < 130; i++) {
+    const x = rnd() * WORLD_W, y = rnd() * WORLD_H;
+    let onRoad = false;
+    for (let j = 0; j < line.length; j += 4) { if (dist2(x, y, line[j].x, line[j].y) < (TRACK_HALF + 18) * (TRACK_HALF + 18)) { onRoad = true; break; } }
+    if (onRoad) continue;
+    g.fillStyle = th.deco;
+    g.beginPath(); g.arc(x, y, 4 + rnd() * 8, 0, TAU); g.fill();
+    g.fillStyle = "rgba(0,0,0,0.18)"; g.beginPath(); g.arc(x + 3, y + 4, 4 + rnd() * 7, 0, TAU); g.fill();
+  }
+  return { line: line, canvas: off, pads: pads, wets: wets };
+}
+/* ---------------- Racers ---------------- */
+function makeRacer(name, color, carIdx, isPlayer) {
+  const car = CARS[carIdx % CARS.length];
+  return { name: name, color: color, car: car, isPlayer: !!isPlayer,
+    x: 0, y: 0, angle: 0, vx: 0, vy: 0, sample: 0, lap: 1, progress: 0,
+    lapStart: 0, lastLap: 0, bestLap: 0, finished: false, finishTime: 0,
+    boost: 0, driftCharge: 0, skill: 0.9 + Math.random() * 0.14, lane: (Math.random() - 0.5) * 40, points: 0 };
+}
+function placeOnGrid(racers, line) {
+  for (let i = 0; i < racers.length; i++) {
+    const back = 14 + Math.floor(i / 2) * 16;
+    const idx = (line.length - back + line.length) % line.length;
+    const p = line[idx], side = (i % 2 === 0 ? -1 : 1) * 18;
+    const r = racers[i];
+    r.x = p.x + p.nx * side; r.y = p.y + p.ny * side;
+    r.angle = p.angle; r.vx = 0; r.vy = 0; r.sample = idx;
+    r.lap = 1; r.progress = -back; r.finished = false; r.bestLap = 0; r.lastLap = 0; r.boost = 0; r.driftCharge = 0;
+  }
+}
+function updateProgress(r, line, race) {
+  const prev = r.sample;
+  r.sample = nearestSample(line, r.x, r.y, r.sample);
+  let delta = r.sample - prev;
+  if (delta > line.length / 2) delta -= line.length;
+  if (delta < -line.length / 2) delta += line.length;
+  r.progress += delta;
+  if (r.progress >= line.length && !r.finished) {
+    r.progress -= line.length;
+    const now = race.time;
+    if (r.lapStart > 0) {
+      r.lastLap = now - r.lapStart;
+      if (!r.bestLap || r.lastLap < r.bestLap) r.bestLap = r.lastLap;
+    }
+    r.lapStart = now;
+    if (r.lap >= race.laps) { r.finished = true; r.finishTime = now; }
+    else r.lap++;
+  }
+}
+function racePosition(racers, me) {
+  const sorted = racers.slice().sort(function (a, b) {
+    const pa = (a.lap - 1) * 100000 + a.progress + (a.finished ? 1e9 - a.finishTime : 0);
+    const pb = (b.lap - 1) * 100000 + b.progress + (b.finished ? 1e9 - b.finishTime : 0);
+    return pb - pa;
+  });
+  return sorted.indexOf(me) + 1;
+}
+/* ---------------- Physics + AI ---------------- */
+function driveRacer(r, input, dt, track, race) {
+  const line = track.line;
+  const p = line[r.sample];
+  const lateral = (r.x - p.x) * p.nx + (r.y - p.y) * p.ny;
+  const offTrack = Math.abs(lateral) > TRACK_HALF;
+  let onWet = false;
+  for (const wi of track.wets) { if (Math.abs(r.sample - wi) < 5) { onWet = true; break; } }
+  const fx = Math.cos(r.angle), fy = Math.sin(r.angle);
+  const rx = -fy, ry = fx;
+  let fSpeed = r.vx * fx + r.vy * fy;
+  let rSpeed = r.vx * rx + r.vy * ry;
+  const topSpeed = r.car.top * (offTrack ? 0.45 : 1);
+  if (input.throttle) fSpeed += r.car.accel * dt * (1 - clamp(fSpeed / topSpeed, 0, 1) * 0.7);
+  if (input.brake) fSpeed -= (fSpeed > 10 ? 260 : 90) * dt;
+  fSpeed -= fSpeed * (offTrack ? 0.9 : 0.22) * dt;
+  const grip = r.car.grip * (onWet ? 0.45 : 1) * (input.handbrake ? 0.35 : 1);
+  rSpeed -= rSpeed * clamp(grip * dt * 3.2, 0, 1);
+  const steerRate = 2.5 * clamp(Math.abs(fSpeed) / 120, 0, 1) * (fSpeed < 0 ? -1 : 1);
+  r.angle += input.steer * steerRate * dt * (input.handbrake ? 1.45 : 1);
+  if (input.handbrake && Math.abs(rSpeed) > 26 && Math.abs(fSpeed) > 90) {
+    r.driftCharge = clamp(r.driftCharge + dt * 0.55, 0, 1);
+  }
+  if (r.driftCharge >= 1 && !input.handbrake) { r.boost = clamp(r.boost + 0.5, 0, 1); r.driftCharge = 0; }
+  if (input.boost && r.boost > 0) { fSpeed += 210 * dt; r.boost = clamp(r.boost - dt * 0.5, 0, 1); }
+  for (const pi of track.pads) { if (Math.abs(r.sample - pi) < 3 && Math.abs(lateral) < 30) { r.boost = clamp(r.boost + dt * 1.6, 0, 1); break; } }
+  /* slipstream: close behind a rival builds boost */
+  for (const o of race.racers) {
+    if (o === r) continue;
+    const dx = o.x - r.x, dy = o.y - r.y;
+    const ahead = dx * fx + dy * fy, side = Math.abs(dx * rx + dy * ry);
+    if (ahead > 18 && ahead < 85 && side < 20 && fSpeed > 120) { r.boost = clamp(r.boost + dt * 0.35, 0, 1); fSpeed += 26 * dt; }
+  }
+  const nfx = Math.cos(r.angle), nfy = Math.sin(r.angle), nrx = -nfy, nry = nfx;
+  r.vx = nfx * fSpeed + nrx * rSpeed;
+  r.vy = nfy * fSpeed + nry * rSpeed;
+  r.x += r.vx * dt; r.y += r.vy * dt;
+  r.x = clamp(r.x, 16, WORLD_W - 16); r.y = clamp(r.y, 16, WORLD_H - 16);
+  r.speedKmh = Math.round(Math.abs(fSpeed) * 0.62);
+  r.offTrack = offTrack; r.onWet = onWet;
+}
+function aiInput(r, track, race) {
+  const line = track.line;
+  const look = 16 + Math.round(Math.abs(r.speedKmh || 0) / 9);
+  const target = line[(r.sample + look) % line.length];
+  const tx = target.x + target.nx * r.lane, ty = target.y + target.ny * r.lane;
+  let diff = Math.atan2(ty - r.y, tx - r.x) - r.angle;
+  while (diff > Math.PI) diff -= TAU;
+  while (diff < -Math.PI) diff += TAU;
+  const curve = Math.abs(diff);
+  const want = r.car.top * r.skill * (curve > 0.55 ? 0.55 : (curve > 0.3 ? 0.78 : 1));
+  const speed = Math.hypot(r.vx, r.vy);
+  if (race.time % 4 < 0.02) r.lane = clamp(r.lane + (Math.random() - 0.5) * 8, -20, 20);
+  return { steer: clamp(diff * 2.4, -1, 1), throttle: speed < want, brake: speed > want + 30,
+    handbrake: curve > 0.62 && speed > 150, boost: r.boost > 0.6 && curve < 0.2 };
+}
+function collideRacers(racers) {
+  for (let i = 0; i < racers.length; i++) for (let j = i + 1; j < racers.length; j++) {
+    const a = racers[i], b = racers[j];
+    const d2 = dist2(a.x, a.y, b.x, b.y);
+    if (d2 < 26 * 26 && d2 > 0.01) {
+      const d = Math.sqrt(d2), push = (26 - d) / 2;
+      const ux = (b.x - a.x) / d, uy = (b.y - a.y) / d;
+      a.x -= ux * push; a.y -= uy * push; b.x += ux * push; b.y += uy * push;
+      a.vx *= 0.92; a.vy *= 0.92; b.vx *= 0.92; b.vy *= 0.92;
+    }
+  }
+}
+/* ---------------- Game state ---------------- */
+const params = new URLSearchParams(location.search);
+const DEMO = params.get("demo") === "1";
+const SHOT_SCREEN = params.get("screen") || "";
+const game = {
+  screen: "title", circuitIdx: clamp(parseInt(params.get("circuit") || "0", 10) || 0, 0, 3),
+  carIdx: 0, mode: "championship", round: 0, muted: false,
+  track: null, racers: [], player: null, race: null, keys: {}, countdown: 0,
+  standings: [], lastTs: 0, demoTime: 0
+};
+function startRace(circuitIdx, carIdx, mode) {
+  game.circuitIdx = circuitIdx; game.carIdx = carIdx; game.mode = mode;
+  const circuit = CIRCUITS[circuitIdx];
+  game.track = renderTrack(circuit);
+  const racers = [makeRacer("You", CARS[carIdx].color, carIdx, true)];
+  for (let i = 0; i < 7; i++) racers.push(makeRacer(RIVAL_NAMES[i], RIVAL_COLORS[i], (carIdx + i + 1) % CARS.length, false));
+  if (game.standings.length) {
+    for (const r of racers) { const s = game.standings.find(function (x) { return x.name === r.name; }); if (s) r.points = s.points; }
+  }
+  placeOnGrid(racers, game.track.line);
+  game.racers = racers; game.player = racers[0];
+  game.race = { time: 0, laps: mode === "timetrial" ? 3 : circuit.laps, racers: racers, started: false };
+  game.countdown = DEMO ? 0 : 3.2;
+  game.screen = "race";
+}
+function finishRace() {
+  const sorted = game.racers.slice().sort(function (a, b) {
+    const pa = (a.lap - 1) * 100000 + a.progress + (a.finished ? 1e9 - a.finishTime : 0);
+    const pb = (b.lap - 1) * 100000 + b.progress + (b.finished ? 1e9 - b.finishTime : 0);
+    return pb - pa;
+  });
+  const pts = [25, 18, 15, 12, 10, 8, 6, 4];
+  sorted.forEach(function (r, i) { r.points += pts[i] || 0; r.finalPos = i + 1; });
+  game.standings = game.racers.map(function (r) { return { name: r.name, points: r.points, color: r.color }; })
+    .sort(function (a, b) { return b.points - a.points; });
+  game.results = sorted;
+  game.screen = "results";
+}
+function playerInput() {
+  if (DEMO) return aiInput(game.player, game.track, game.race);
+  const k = game.keys;
+  return {
+    steer: (k.ArrowLeft || k.KeyA ? -1 : 0) + (k.ArrowRight || k.KeyD ? 1 : 0),
+    throttle: !!(k.ArrowUp || k.KeyW), brake: !!(k.ArrowDown || k.KeyS),
+    handbrake: !!k.Space, boost: !!(k.ShiftLeft || k.ShiftRight)
+  };
+}
+function stepRace(dt) {
+  if (game.countdown > 0) { game.countdown -= dt; return; }
+  game.race.started = true;
+  game.race.time += dt;
+  for (const r of game.racers) {
+    if (r.lapStart === 0 && game.race.time > 0) r.lapStart = game.race.time;
+    const input = r.isPlayer ? playerInput() : aiInput(r, game.track, game.race);
+    driveRacer(r, input, dt, game.track, game.race);
+    updateProgress(r, game.track.line, game.race);
+  }
+  collideRacers(game.racers);
+  if (game.player.finished || game.racers.every(function (r) { return r.finished; })) finishRace();
+}
+/* ---------------- Drawing ---------------- */
+function drawCar(g, r, camX, camY) {
+  g.save(); g.translate(r.x - camX, r.y - camY); g.rotate(r.angle);
+  g.fillStyle = "rgba(0,0,0,0.25)"; g.fillRect(-13, -6, 30, 15);
+  g.fillStyle = r.color; g.beginPath();
+  g.moveTo(16, 0); g.lineTo(8, -8); g.lineTo(-12, -8); g.lineTo(-16, -4); g.lineTo(-16, 4); g.lineTo(-12, 8); g.lineTo(8, 8); g.closePath(); g.fill();
+  g.fillStyle = "#1c2733"; g.fillRect(-4, -5, 10, 10);
+  g.fillStyle = "#0d0d0d";
+  g.fillRect(8, -10, 6, 4); g.fillRect(8, 6, 6, 4); g.fillRect(-13, -10, 6, 4); g.fillRect(-13, 6, 6, 4);
+  g.fillStyle = "#fff"; g.fillRect(13, -5, 3, 3); g.fillRect(13, 2, 3, 3);
+  g.restore();
+  if (r.isPlayer) {
+    g.fillStyle = "#ffd94a"; g.beginPath();
+    g.moveTo(r.x - camX, r.y - camY - 26); g.lineTo(r.x - camX - 6, r.y - camY - 36); g.lineTo(r.x - camX + 6, r.y - camY - 36); g.closePath(); g.fill();
+  }
+}
+function drawMinimap(g) {
+  const line = game.track.line, mx = W - 232, my = 12, mw = 220, mh = 132;
+  g.fillStyle = "rgba(8,24,32,0.82)"; g.fillRect(mx, my, mw, mh);
+  g.strokeStyle = "#3f7d8c"; g.strokeRect(mx, my, mw, mh);
+  g.strokeStyle = "#e8e3d5"; g.lineWidth = 3; g.beginPath();
+  for (let i = 0; i <= line.length; i += 2) {
+    const p = line[i % line.length];
+    const x = mx + 8 + (p.x / WORLD_W) * (mw - 16), y = my + 8 + (p.y / WORLD_H) * (mh - 16);
+    if (i === 0) g.moveTo(x, y); else g.lineTo(x, y);
+  }
+  g.stroke();
+  for (const r of game.racers) {
+    g.fillStyle = r.isPlayer ? "#ffd94a" : r.color;
+    g.beginPath(); g.arc(mx + 8 + (r.x / WORLD_W) * (mw - 16), my + 8 + (r.y / WORLD_H) * (mh - 16), r.isPlayer ? 4 : 3, 0, TAU); g.fill();
+  }
+  g.fillStyle = "#cfe6ee"; g.font = "10px Verdana"; g.fillText(CIRCUITS[game.circuitIdx].name.toUpperCase(), mx + 8, my + mh - 6);
+}
+function drawHUD(g) {
+  const p = game.player, race = game.race;
+  g.fillStyle = "rgba(8,24,32,0.85)"; g.fillRect(12, 12, 330, 122);
+  g.strokeStyle = "#3f7d8c"; g.strokeRect(12, 12, 330, 122);
+  g.fillStyle = "#ffd94a"; g.font = "bold 26px Verdana";
+  g.fillText("LAP " + Math.min(p.lap, race.laps) + "/" + race.laps, 24, 44);
+  g.fillStyle = "#fff"; g.font = "bold 22px Verdana";
+  g.fillText((p.speedKmh || 0) + " km/h", 170, 44);
+  g.font = "13px Verdana"; g.fillStyle = "#cfe6ee";
+  g.fillText("POS " + racePosition(game.racers, p) + "/8    TIME " + fmtTime(race.time), 24, 70);
+  g.fillText("BEST " + fmtTime(p.bestLap) + "    LAST " + fmtTime(p.lastLap), 24, 90);
+  g.font = "9px Verdana";
+  g.fillText("BOOST (SHIFT)", 24, 106); g.fillText("DRIFT CHARGE", 190, 106);
+  g.fillStyle = "#12303a"; g.fillRect(24, 110, 140, 8);
+  g.fillStyle = "#ffd94a"; g.fillRect(24, 110, 140 * p.boost, 8);
+  g.fillStyle = "#12303a"; g.fillRect(190, 110, 140, 8);
+  g.fillStyle = "#4fae62"; g.fillRect(190, 110, 140 * p.driftCharge, 8);
+  const tide = 0.5 + 0.5 * Math.sin(race.time / 18);
+  g.fillStyle = "rgba(8,24,32,0.85)"; g.fillRect(12, H - 44, 300, 32);
+  g.fillStyle = "#cfe6ee"; g.font = "11px Verdana";
+  g.fillText("TIDE CLOCK " + (tide > 0.65 ? "HIGH - WET PATCHES SLICK" : (tide < 0.35 ? "LOW - GRIP IS GOOD" : "TURNING")), 22, H - 24);
+  g.fillStyle = "#3f8ea6"; g.fillRect(180, H - 34, 110 * tide, 8);
+  if (p.offTrack) { g.fillStyle = "#ff7a5c"; g.font = "bold 16px Verdana"; g.fillText("OFF TRACK", 560, 40); }
+  if (game.countdown > 0) {
+    g.fillStyle = "rgba(0,0,0,0.45)"; g.fillRect(0, 0, W, H);
+    g.fillStyle = "#ffd94a"; g.font = "bold 90px Verdana"; g.textAlign = "center";
+    g.fillText(String(Math.ceil(game.countdown)), W / 2, H / 2); g.textAlign = "left";
+  }
+  drawMinimap(g);
+}
+function drawRace(g) {
+  const p = game.player;
+  const camX = clamp(p.x - W / 2, 0, WORLD_W - W), camY = clamp(p.y - H / 2, 0, WORLD_H - H);
+  g.drawImage(game.track.canvas, camX, camY, W, H, 0, 0, W, H);
+  const sorted = game.racers.slice().sort(function (a, b) { return a.y - b.y; });
+  for (const r of sorted) drawCar(g, r, camX, camY);
+  drawHUD(g);
+  g.fillStyle = "rgba(8,24,32,0.7)"; g.fillRect(W - 470, H - 30, 458, 20);
+  g.fillStyle = "#cfe6ee"; g.font = "11px Verdana";
+  g.fillText("WASD / ARROWS drive - SPACE drift - SHIFT boost - R reset - P pause", W - 460, H - 16);
+}
+function panel(g, x, y, w, h) {
+  g.fillStyle = "rgba(8,24,32,0.92)"; g.fillRect(x, y, w, h);
+  g.strokeStyle = "#3f7d8c"; g.lineWidth = 2; g.strokeRect(x, y, w, h);
+}
+function drawTitle(g) {
+  g.fillStyle = "#0e2a33"; g.fillRect(0, 0, W, H);
+  const th = CIRCUITS[game.circuitIdx].theme;
+  g.fillStyle = th.water; g.globalAlpha = 0.35;
+  g.beginPath(); g.ellipse(240, 400, 420, 90, 0, 0, TAU); g.fill();
+  g.beginPath(); g.ellipse(1080, 70, 380, 80, 0, 0, TAU); g.fill(); g.globalAlpha = 1;
+  g.fillStyle = "#ffd94a"; g.font = "bold 54px Verdana"; g.fillText("TIDECLOCK LEAGUE", 60, 92);
+  g.fillStyle = "#cfe6ee"; g.font = "16px Verdana";
+  g.fillText("Four tidal circuits. Six cars. Seven rivals. Drift, slipstream and the turning tide.", 62, 122);
+  panel(g, 60, 150, 560, 240);
+  g.fillStyle = "#fff"; g.font = "bold 17px Verdana"; g.fillText("CIRCUITS (click or 1-4)", 80, 182);
+  CIRCUITS.forEach(function (c, i) {
+    const y = 196 + i * 46;
+    g.fillStyle = i === game.circuitIdx ? "#ffd94a" : "#12303a"; g.fillRect(80, y, 520, 38);
+    g.fillStyle = i === game.circuitIdx ? "#12303a" : "#e8f2f6"; g.font = "bold 15px Verdana";
+    g.fillText((i + 1) + ". " + c.name + "  -  " + c.laps + " laps", 92, y + 17);
+    g.font = "11px Verdana"; g.fillText(c.note, 92, y + 32);
+  });
+  panel(g, 660, 150, 560, 240);
+  g.fillStyle = "#fff"; g.font = "bold 17px Verdana"; g.fillText("YOUR CAR (click or Q/E)", 680, 182);
+  const car = CARS[game.carIdx];
+  g.fillStyle = car.color; g.fillRect(680, 196, 120, 34);
+  g.fillStyle = "#fff"; g.font = "bold 19px Verdana"; g.fillText(car.name, 820, 220);
+  g.font = "12px Verdana"; g.fillStyle = "#cfe6ee"; g.fillText(car.blurb, 820, 238);
+  [["TOP SPEED", car.top / 360], ["ACCEL", car.accel / 200], ["GRIP", car.grip / 4]].forEach(function (row, i) {
+    const y = 262 + i * 30;
+    g.fillStyle = "#cfe6ee"; g.font = "11px Verdana"; g.fillText(row[0], 680, y + 10);
+    g.fillStyle = "#12303a"; g.fillRect(790, y, 300, 12);
+    g.fillStyle = "#ffd94a"; g.fillRect(790, y, 300 * clamp(row[1], 0, 1), 12);
+  });
+  g.fillStyle = "#cfe6ee"; g.font = "12px Verdana";
+  g.fillText("Rivals: " + RIVAL_NAMES.join(", "), 680, 362);
+  g.fillStyle = "#ffd94a"; g.fillRect(60, 410, 300, 44);
+  g.fillStyle = "#12303a"; g.font = "bold 18px Verdana"; g.fillText("ENTER - CHAMPIONSHIP", 76, 439);
+  g.fillStyle = "#3f7d8c"; g.fillRect(380, 410, 260, 44);
+  g.fillStyle = "#fff"; g.fillText("T - TIME TRIAL", 404, 439);
+  g.fillStyle = "#cfe6ee"; g.font = "12px Verdana";
+  g.fillText("Championship: points over all 4 rounds (25-18-15-12-10-8-6-4).", 680, 430);
+}
+function drawResults(g) {
+  drawRace(g);
+  panel(g, 340, 60, 600, 360);
+  g.fillStyle = "#ffd94a"; g.font = "bold 30px Verdana"; g.fillText("RACE RESULT", 380, 104);
+  g.font = "15px Verdana";
+  (game.results || []).forEach(function (r, i) {
+    const y = 140 + i * 30;
+    g.fillStyle = r.color; g.fillRect(380, y - 13, 22, 14);
+    g.fillStyle = r.isPlayer ? "#ffd94a" : "#fff";
+    g.fillText((i + 1) + ". " + r.name + "   " + (r.finished ? fmtTime(r.finishTime) : "DNF") + "   best " + fmtTime(r.bestLap) + "   " + r.points + " pts", 414, y);
+  });
+  g.fillStyle = "#cfe6ee"; g.font = "13px Verdana";
+  g.fillText(game.round >= 3 && game.mode === "championship" ? "Championship complete - ENTER for a new season" : "ENTER - next round", 380, 400);
+}
+function drawPaused(g) {
+  drawRace(g);
+  panel(g, 490, 170, 300, 130);
+  g.fillStyle = "#ffd94a"; g.font = "bold 30px Verdana"; g.fillText("PAUSED", 560, 220);
+  g.fillStyle = "#fff"; g.font = "14px Verdana"; g.fillText("P resume - ESC title", 545, 256);
+}
+function frame(ts) {
+  const dt = clamp((ts - game.lastTs) / 1000 || 0.016, 0, 0.05);
+  game.lastTs = ts;
+  if (game.screen === "race") { stepRace(dt); drawRace(ctx); }
+  else if (game.screen === "title") drawTitle(ctx);
+  else if (game.screen === "results") drawResults(ctx);
+  else if (game.screen === "paused") drawPaused(ctx);
+  requestAnimationFrame(frame);
+}
+/* ---------------- Input ---------------- */
+document.addEventListener("keydown", function (e) {
+  game.keys[e.code] = true;
+  if (["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Space"].indexOf(e.code) >= 0) e.preventDefault();
+  if (game.screen === "title") {
+    if (e.code >= "Digit1" && e.code <= "Digit4") game.circuitIdx = parseInt(e.code.slice(5), 10) - 1;
+    if (e.code === "KeyQ") game.carIdx = (game.carIdx + CARS.length - 1) % CARS.length;
+    if (e.code === "KeyE") game.carIdx = (game.carIdx + 1) % CARS.length;
+    if (e.code === "Enter") { game.round = 0; game.standings = []; startRace(game.circuitIdx, game.carIdx, "championship"); }
+    if (e.code === "KeyT") startRace(game.circuitIdx, game.carIdx, "timetrial");
+  } else if (game.screen === "race") {
+    if (e.code === "KeyP") game.screen = "paused";
+    if (e.code === "Escape") game.screen = "title";
+    if (e.code === "KeyR") { const p = game.track.line[game.player.sample]; game.player.x = p.x; game.player.y = p.y; game.player.angle = p.angle; game.player.vx = 0; game.player.vy = 0; }
+  } else if (game.screen === "paused") {
+    if (e.code === "KeyP") game.screen = "race";
+    if (e.code === "Escape") game.screen = "title";
+  } else if (game.screen === "results" && e.code === "Enter") {
+    if (game.mode === "championship" && game.round < 3) { game.round++; startRace((game.circuitIdx + 1) % 4, game.carIdx, "championship"); }
+    else { game.round = 0; game.standings = []; game.screen = "title"; }
+  }
+});
+document.addEventListener("keyup", function (e) { game.keys[e.code] = false; });
+canvas.addEventListener("click", function (e) {
+  const rect = canvas.getBoundingClientRect();
+  const x = (e.clientX - rect.left) * (W / rect.width), y = (e.clientY - rect.top) * (H / rect.height);
+  if (game.screen !== "title") return;
+  CIRCUITS.forEach(function (c, i) { if (x > 80 && x < 600 && y > 196 + i * 46 && y < 234 + i * 46) game.circuitIdx = i; });
+  if (x > 660 && x < 1220 && y > 150 && y < 390) game.carIdx = (game.carIdx + 1) % CARS.length;
+  if (x > 60 && x < 360 && y > 410 && y < 454) { game.round = 0; game.standings = []; startRace(game.circuitIdx, game.carIdx, "championship"); }
+  if (x > 380 && x < 640 && y > 410 && y < 454) startRace(game.circuitIdx, game.carIdx, "timetrial");
+});
+/* ---------------- Boot + screenshot scenes ---------------- */
+if (SHOT_SCREEN === "results") {
+  startRace(game.circuitIdx, 0, "championship");
+  game.racers.forEach(function (r, i) { r.finished = true; r.finishTime = 142 + i * 3.7; r.bestLap = 44 + i * 1.3; r.progress = 100 - i * 4; });
+  finishRace();
+} else if (DEMO) {
+  startRace(game.circuitIdx, clamp(parseInt(params.get("car") || "0", 10) || 0, 0, 5), "championship");
+  const warm = clamp(parseInt(params.get("warm") || "0", 10) || 0, 0, 4000);
+  for (let i = 0; i < warm; i++) stepRace(1 / 30);
+} else if (SHOT_SCREEN === "title") {
+  game.screen = "title";
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
